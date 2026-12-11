@@ -27,3 +27,13 @@
 生成标题时，插件会通过 Paseo 原生后台 Agent 接口，将工作区首条消息（重新生成时为首条消息加最近几条用户消息，合计最多 3,000 字符）、附件文件名及可选的 `/retitle` 提示发送给 Paseo 元数据生成所配置的 Provider 与模型。启用「优先尊重仓库 paseo.json」时，插件仅向上只读检查最近的 Git 仓库根目录是否存在 `paseo.json`。插件设置通过 Paseo 主机级插件设置接口保存为 JSON，不下载或安装任何外部软件，也不发起 Paseo 之外的直接网络请求。
 
 限制说明：本插件仅自定义工作区标题；Commit 信息、PR 摘要和 Worktree 分支名仍由 Paseo 内置元数据生成及各仓库 `paseo.json` 控制。由于 Paseo 暂未提供取消内置元数据生成的钩子，内置后台调用仍可能运行，但不会覆盖本插件接管的标题。
+
+## 更多 Paseo 插件
+
+同作者的其他 Paseo 插件，可与 Custom Title 搭配使用：
+
+- **[Tree Sidebar](https://github.com/NightWatcher314/paseo-tree-sidebar)** — 多代理树形侧边栏，将子代理、后台任务和跨 worktree 会话按血缘嵌套展示，支持内联搜索筛选、置顶与折叠。内置与 Custom Title 的联动，支持在侧边栏一键 **AI 重新命名**。
+- **[Reply Quote](https://github.com/NightWatcher314/paseo-reply-quote)** — 在桌面端/Web 端通过划词条、在 iOS/Android 通过引用弹层与对话大纲，引用任意一段 Agent 回复到输入框。
+- **[Live Browser](https://github.com/NightWatcher314/paseo-live-browser)** — 宿主机共享实时 Chromium 浏览器，Agent 自动操作的同时你可以在桌面或手机实时观看并随时接管。
+- **[Usage Bridge](https://github.com/NightWatcher314/paseo-usage-bridge)** — 将任意可执行脚本接入 Paseo 用量面板，统一监控中转站、第三方服务商或自定义 API 的配额、窗口与余额。
+- **[Paseo Loader](https://github.com/NightWatcher314/paseo-loader)** — 将 Paseo 生成回复时的默认点阵替换为旋转符号、轮播状态词与脉冲三点，支持自定义词库与主题配色。
