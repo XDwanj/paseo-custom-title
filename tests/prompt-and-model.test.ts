@@ -14,6 +14,7 @@ import {
   isPlaceholderTitle,
   isLowSignalMessage,
   parseGeneratedTitle,
+  parseGeneratedTitles,
   ZERO_WIDTH_GUARD,
 } from "../server/prompt";
 import {
@@ -441,4 +442,33 @@ test("extractRecentAssistantSummary skips system error responses", () => {
     { item: { type: "assistant_message", text: '[System Error] {"type":"error","status":400}' } },
   ];
   assert.equal(extractRecentAssistantSummary(entries), "第一条回复：已分析完成");
+});
+
+test("parseGeneratedTitles parses dual workspace title and semantic agentTitle", () => {
+  assert.deepEqual(
+    parseGeneratedTitles(
+      '{"title":"feat_jack_device_timed_notification","agentTitle":"定时通知：核查测试环境部署状态"}',
+      64,
+    ),
+    {
+      title: "feat_jack_device_timed_notification",
+      agentTitle: "定时通知：核查测试环境部署状态",
+    },
+  );
+  assert.deepEqual(
+    parseGeneratedTitles('{"title":"fix_wj_ad_play_state"}', 64),
+    {
+      title: "fix_wj_ad_play_state",
+      agentTitle: null,
+    },
+  );
+  const prompt = buildTitlePrompt({
+    instructions: DEFAULT_TITLE_INSTRUCTIONS,
+    maxLength: DEFAULT_MAX_LENGTH,
+    sourceText: "排查投放状态",
+    workspaceContext: "opened_folder: master\n- fix_wj_ad_play_state (edit/write=2)",
+    splitAgentTitle: true,
+  });
+  assert.ok(prompt.includes('"agentTitle"'));
+  assert.ok(prompt.includes("Agent tab title (`agentTitle`)"));
 });

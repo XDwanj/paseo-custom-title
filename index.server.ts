@@ -378,6 +378,7 @@ export default function contribute(server: PluginServerContext) {
     hint?: string | null;
     clearPending?: boolean;
     syncedFolder?: string | null;
+    targetAgentId?: string | null;
   }): Promise<{ title: string | null; provider: string | null; error: string | null }> {
     const {
       paseo,
@@ -391,6 +392,7 @@ export default function contribute(server: PluginServerContext) {
       hint = null,
       clearPending = false,
       syncedFolder = null,
+      targetAgentId = null,
     } = options;
 
     if (inFlightWorkspaces.has(workspaceId)) {
@@ -427,7 +429,7 @@ export default function contribute(server: PluginServerContext) {
           await wsRef.setMetadata({ [PENDING_META_KEY]: null }).catch(() => {});
         }
         console.warn("[paseo-custom-title] generation failed:", result.error);
-        return result;
+        return { title: null, provider: result.provider, error: result.error };
       }
 
       if (!forceOverwrite) {
@@ -449,8 +451,9 @@ export default function contribute(server: PluginServerContext) {
 
       await wsRef.setTitle(result.title);
       lastNonTriggerTitle.set(workspaceId, result.title);
+      const agentTitle = result.agentTitle ?? result.title;
       if (cfg.renameAgentTab) {
-        await mirrorTitleToSoleAgent(paseo, workspaceId, result.title);
+        await mirrorTitleToSoleAgent(paseo, workspaceId, agentTitle, targetAgentId);
       }
       await wsRef
         .setMetadata({
@@ -462,9 +465,9 @@ export default function contribute(server: PluginServerContext) {
         .catch(() => {});
 
       console.log(
-        `[paseo-custom-title] workspace=${workspaceId} provider=${result.provider} title=${JSON.stringify(result.title)}`,
+        `[paseo-custom-title] workspace=${workspaceId} provider=${result.provider} title=${JSON.stringify(result.title)} agentTitle=${JSON.stringify(agentTitle)}`,
       );
-      return result;
+      return { title: result.title, provider: result.provider, error: null };
     } finally {
       setInFlight(workspaceId, false);
     }
@@ -474,6 +477,7 @@ export default function contribute(server: PluginServerContext) {
     paseo: PaseoApi,
     workspaceId: string,
     title: string,
+    targetAgentId?: string | null,
   ): Promise<void> {
     try {
       const agentsResult = await paseo.agents.list({ page: { limit: 200 } });
@@ -482,7 +486,9 @@ export default function contribute(server: PluginServerContext) {
         workspaceId,
         INTERNAL_META_KEY,
       );
-      const agent = pickSoleTabAgent(ranked);
+      const agent =
+        (targetAgentId ? ranked.find((item) => item.id === targetAgentId) : null) ??
+        pickSoleTabAgent(ranked);
       if (!agent || stripGuardAndTrim(agent.title) === title) {
         return;
       }
@@ -549,6 +555,7 @@ export default function contribute(server: PluginServerContext) {
       forceOverwrite: true,
       hint: hint ?? null,
       syncedFolder: resolved.primaryAutoSyncFolder,
+      targetAgentId: agentId ?? null,
     });
   }
 
@@ -862,6 +869,7 @@ export default function contribute(server: PluginServerContext) {
         workspaceContext: snapshot.workspaceContext,
         placeholderTitle: workspace.title?.trim() || null,
         syncedFolder: snapshot.primaryAutoSyncFolder,
+        targetAgentId: agent.id,
       }).catch((error) => {
         console.error("[paseo-custom-title] agent.turn.after error:", error);
       });
@@ -904,6 +912,7 @@ export default function contribute(server: PluginServerContext) {
       workspaceContext: snapshot.workspaceContext,
       forceOverwrite: true,
       syncedFolder: targetFolder,
+      targetAgentId: agent.id,
     }).catch((error) => {
       console.error("[paseo-custom-title] agent.turn.after folder sync error:", error);
     });

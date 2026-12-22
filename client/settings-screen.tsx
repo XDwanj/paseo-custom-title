@@ -226,7 +226,7 @@ function SettingsControls({
           />
           <SettingsSwitch
             label="Rename the agent Tab too"
-            hint="When a workspace has exactly one agent, give its Tab the same generated title. Workspaces with several agents keep their Tab titles."
+            hint="Generate a concise semantic task summary for the agent Tab title while keeping the workspace title focused on the detected workspace folder."
             value={settings.values.renameAgentTab}
             disabled={settings.saving}
             onValueChange={(v) => saveBoolean("renameAgentTab", v)}

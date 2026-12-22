@@ -1,7 +1,7 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TitleSettingsValues } from "../shared/settings";
 import { resolveMetadataModels } from "./model-resolver";
-import { buildTitlePrompt, parseGeneratedTitle } from "./prompt";
+import { buildTitlePrompt, parseGeneratedTitles } from "./prompt";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -16,8 +16,19 @@ const TITLE_OUTPUT_SCHEMA: Record<string, unknown> = {
   additionalProperties: false,
 };
 
+const DUAL_TITLE_OUTPUT_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  properties: {
+    title: { type: "string", minLength: 1, maxLength: 80 },
+    agentTitle: { type: "string", minLength: 1, maxLength: 80 },
+  },
+  required: ["title", "agentTitle"],
+  additionalProperties: false,
+};
+
 export interface GenerateCustomTitleResult {
   title: string | null;
+  agentTitle: string | null;
   provider: string | null;
   error: string | null;
 }
@@ -39,6 +50,7 @@ export async function generateCustomTitle(options: {
   } catch (error) {
     return {
       title: null,
+      agentTitle: null,
       provider: null,
       error: `Failed to resolve Paseo metadata model: ${error instanceof Error ? error.message : String(error)}`,
     };
@@ -47,17 +59,20 @@ export async function generateCustomTitle(options: {
   if (resolution.candidates.length === 0) {
     return {
       title: null,
+      agentTitle: null,
       provider: null,
       error: "No enabled metadata generation provider/model found in Paseo settings.",
     };
   }
 
+  const splitAgentTitle = settings.renameAgentTab;
   const prompt = buildTitlePrompt({
     instructions: settings.promptInstructions,
     maxLength: settings.maxLength,
     sourceText,
     hint,
     workspaceContext,
+    splitAgentTitle,
   });
 
   const errors: string[] = [];
@@ -75,7 +90,7 @@ export async function generateCustomTitle(options: {
         },
         title: "Custom title generator",
         prompt,
-        outputSchema: TITLE_OUTPUT_SCHEMA,
+        outputSchema: splitAgentTitle ? DUAL_TITLE_OUTPUT_SCHEMA : TITLE_OUTPUT_SCHEMA,
         background: true,
         autoArchive: true,
         metadata: {
@@ -113,10 +128,11 @@ export async function generateCustomTitle(options: {
         continue;
       }
 
-      const parsed = parseGeneratedTitle(rawText, settings.maxLength);
+      const parsed = parseGeneratedTitles(rawText, settings.maxLength);
       if (parsed) {
         return {
-          title: parsed,
+          title: parsed.title,
+          agentTitle: parsed.agentTitle ?? parsed.title,
           provider: providerSpec,
           error: null,
         };
@@ -134,6 +150,7 @@ export async function generateCustomTitle(options: {
 
   return {
     title: null,
+    agentTitle: null,
     provider: null,
     error: errors.join("; ") || "Title generation failed",
   };
