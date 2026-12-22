@@ -14,6 +14,7 @@ import {
   deriveProvisionalTitle,
   expandUserMessage,
   hasRepoTitleInstructions,
+  isLowSignalMessage,
   isPlaceholderTitle,
   ZERO_WIDTH_GUARD,
 } from "./server/prompt";
@@ -23,17 +24,22 @@ import {
   pickPreferredWorkspaceAgents,
 } from "./server/retitle-trigger";
 import {
-  readLeadingUserPrompt,
-  readRecentFocusSource,
-  type TimelineFetch,
+  extractUserMessagesFromTimeline,
+  RECENT_TAIL_WINDOWS,
 } from "./server/source";
 import { generateCustomTitle, INTERNAL_META_KEY } from "./server/title-generator";
 import { pickSoleTabAgent, renameAgent } from "./server/agent-rename";
+import {
+  extractRecentAssistantSummary,
+  extractWorkspaceContextFromTimeline,
+} from "./server/workspace-context";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
 const PENDING_META_KEY = "paseo-custom-title.pending";
 const GENERATED_AT_META_KEY = "paseo-custom-title.generatedAt";
+const GENERATED_TITLE_META_KEY = "paseo-custom-title.generatedTitle";
+const FOLDER_SYNCED_META_KEY = "paseo-custom-title.folderSynced";
 
 interface PendingTitlePayload {
   sourceText: string;
@@ -94,33 +100,126 @@ function stripGuardAndTrim(value: string | null | undefined): string | null {
   return cleaned.length > 0 ? cleaned : null;
 }
 
-function agentTimelineFetch(paseo: PaseoApi, agentId: string): TimelineFetch {
-  const timeline = paseo.agents.ref(agentId).timeline;
-  return (options) => timeline.refetch(options);
+interface AgentSourceSnapshot {
+  sourceText: string | null;
+  workspaceContext: string | null;
+  primaryAutoSyncFolder: string | null;
 }
 
-function readUserPromptFromAgent(paseo: PaseoApi, agentId: string): Promise<string | null> {
-  return readLeadingUserPrompt(agentTimelineFetch(paseo, agentId));
+function mergeTimelineEntries(
+  head: ReadonlyArray<{ id?: string; item?: unknown }> | undefined,
+  tail: ReadonlyArray<{ id?: string; item?: unknown }> | undefined,
+): Array<{ id?: string; item?: unknown }> {
+  const merged: Array<{ id?: string; item?: unknown }> = [];
+  const seen = new Set<string>();
+  for (const list of [head ?? [], tail ?? []]) {
+    for (const entry of list) {
+      const itemId =
+        entry.id ??
+        (entry.item && typeof entry.item === "object" && "id" in entry.item
+          ? String((entry.item as { id?: unknown }).id ?? "")
+          : "");
+      if (itemId) {
+        if (seen.has(itemId)) continue;
+        seen.add(itemId);
+      }
+      merged.push(entry);
+    }
+  }
+  return merged;
 }
 
-function readRecentFocusSourceFromAgent(paseo: PaseoApi, agentId: string): Promise<string | null> {
-  return readRecentFocusSource(agentTimelineFetch(paseo, agentId));
+function appendAssistantSummary(sourceText: string, assistantSummary: string | null): string {
+  if (!assistantSummary) {
+    return sourceText;
+  }
+  const suffix = `\n\n<recent_assistant_reply>\n${assistantSummary}\n</recent_assistant_reply>`;
+  if (sourceText.length + suffix.length <= 3000) {
+    return `${sourceText}${suffix}`;
+  }
+  const budget = Math.max(400, 3000 - suffix.length);
+  return `${sourceText.slice(0, budget)}${suffix}`;
+}
+
+async function readAgentSourceSnapshot(
+  paseo: PaseoApi,
+  agentId: string,
+  cwd: string,
+  focusRecent: boolean,
+): Promise<AgentSourceSnapshot> {
+  const timelineHandle = paseo.agents.ref(agentId).timeline;
+  const fetchEntries = async (options: {
+    direction: "after" | "tail";
+    limit: number;
+    wholeTurns?: boolean;
+  }): Promise<ReadonlyArray<{ id?: string; item?: unknown }>> => {
+    try {
+      const timeline = await timelineHandle.refetch(options);
+      return (timeline.entries ?? []) as ReadonlyArray<{ id?: string; item?: unknown }>;
+    } catch (error) {
+      console.warn(
+        `[paseo-custom-title] failed to read agent timeline (${options.direction}):`,
+        error,
+      );
+      return [];
+    }
+  };
+
+  const headEntries = await fetchEntries({ direction: "after", limit: 30 });
+  const headMessages = extractUserMessagesFromTimeline(headEntries);
+
+  let tailEntries: ReadonlyArray<{ id?: string; item?: unknown }> = [];
+  let tailMessages: string[] = [];
+  const tailWindows = focusRecent ? RECENT_TAIL_WINDOWS : ([80] as const);
+  for (const limit of tailWindows) {
+    tailEntries = await fetchEntries({ direction: "tail", limit, wholeTurns: true });
+    tailMessages = extractUserMessagesFromTimeline(tailEntries);
+    if (
+      !focusRecent ||
+      tailMessages.some((message) => message !== headMessages[0] && !isLowSignalMessage(message))
+    ) {
+      break;
+    }
+  }
+
+  const mergedEntries = mergeTimelineEntries(headEntries, tailEntries);
+  const wsCtx = extractWorkspaceContextFromTimeline(mergedEntries, cwd);
+  const assistantSummary = extractRecentAssistantSummary(tailEntries, 500);
+
+  let baseSource: string | null = null;
+  if (focusRecent) {
+    const first = headMessages[0] ?? tailMessages[0];
+    if (first) {
+      const recent = tailMessages[0] === first ? tailMessages.slice(1) : tailMessages;
+      baseSource = buildRecentFocusSource([first, ...recent]);
+    }
+  } else if (headMessages.length > 0) {
+    baseSource = headMessages.slice(0, 3).join("\n\n").slice(0, 3000);
+  } else if (tailMessages.length > 0) {
+    baseSource = tailMessages.slice(0, 3).join("\n\n").slice(0, 3000);
+  }
+
+  return {
+    sourceText: baseSource ? appendAssistantSummary(baseSource, assistantSummary) : null,
+    workspaceContext: wsCtx.contextBlock,
+    primaryAutoSyncFolder: wsCtx.primaryAutoSyncFolder,
+  };
 }
 
 async function resolveSourceTextForWorkspace(options: {
   paseo: PaseoApi;
   workspace: WorkspaceLike;
+  cwd: string;
   agentId?: string | null;
   hint?: string | null;
   fallbackTitle?: string | null;
   focusRecent?: boolean;
-}): Promise<string | null> {
-  const { paseo, workspace, agentId, hint, fallbackTitle, focusRecent = false } = options;
-  const readAgentSource = focusRecent ? readRecentFocusSourceFromAgent : readUserPromptFromAgent;
+}): Promise<AgentSourceSnapshot> {
+  const { paseo, workspace, cwd, agentId, hint, fallbackTitle, focusRecent = false } = options;
 
   if (agentId) {
-    const direct = await readAgentSource(paseo, agentId);
-    if (direct) {
+    const direct = await readAgentSourceSnapshot(paseo, agentId, cwd, focusRecent);
+    if (direct.sourceText) {
       return direct;
     }
   }
@@ -135,44 +234,93 @@ async function resolveSourceTextForWorkspace(options: {
     INTERNAL_META_KEY,
   );
 
+  let bestWorkspaceContext: string | null = null;
+  let bestAutoSyncFolder: string | null = null;
+
   for (const candidate of rankedAgents) {
     if (candidate.id === agentId) {
       continue;
     }
-    const text = await readAgentSource(paseo, candidate.id);
-    if (text) {
-      return text;
+    const snap = await readAgentSourceSnapshot(paseo, candidate.id, cwd, focusRecent);
+    if (!bestWorkspaceContext && snap.workspaceContext) {
+      bestWorkspaceContext = snap.workspaceContext;
+      bestAutoSyncFolder = snap.primaryAutoSyncFolder;
+    }
+    if (snap.sourceText) {
+      return snap;
     }
   }
 
+  const fallbackCtx = bestWorkspaceContext ?? extractWorkspaceContextFromTimeline([], cwd).contextBlock;
+
   for (const candidate of rankedAgents) {
     const candidateTitle = stripGuardAndTrim(candidate.title);
-    if (candidateTitle && !parseRenameTrigger(candidateTitle).matched && !isPlaceholderTitle(candidateTitle)) {
-      return candidateTitle;
+    if (
+      candidateTitle &&
+      !parseRenameTrigger(candidateTitle).matched &&
+      !isPlaceholderTitle(candidateTitle)
+    ) {
+      return {
+        sourceText: candidateTitle,
+        workspaceContext: fallbackCtx,
+        primaryAutoSyncFolder: bestAutoSyncFolder,
+      };
     }
   }
 
   const trimmedHint = hint?.trim();
   if (trimmedHint) {
-    return trimmedHint;
+    return {
+      sourceText: trimmedHint,
+      workspaceContext: fallbackCtx,
+      primaryAutoSyncFolder: bestAutoSyncFolder,
+    };
   }
 
   const cleanFallback = stripGuardAndTrim(fallbackTitle);
-  if (cleanFallback && !parseRenameTrigger(cleanFallback).matched && !isPlaceholderTitle(cleanFallback)) {
-    return cleanFallback;
+  if (
+    cleanFallback &&
+    !parseRenameTrigger(cleanFallback).matched &&
+    !isPlaceholderTitle(cleanFallback)
+  ) {
+    return {
+      sourceText: cleanFallback,
+      workspaceContext: fallbackCtx,
+      primaryAutoSyncFolder: bestAutoSyncFolder,
+    };
   }
 
   const cleanWorkspaceTitle = stripGuardAndTrim(workspace.title);
-  if (cleanWorkspaceTitle && !parseRenameTrigger(cleanWorkspaceTitle).matched && !isPlaceholderTitle(cleanWorkspaceTitle)) {
-    return cleanWorkspaceTitle;
+  if (
+    cleanWorkspaceTitle &&
+    !parseRenameTrigger(cleanWorkspaceTitle).matched &&
+    !isPlaceholderTitle(cleanWorkspaceTitle)
+  ) {
+    return {
+      sourceText: cleanWorkspaceTitle,
+      workspaceContext: fallbackCtx,
+      primaryAutoSyncFolder: bestAutoSyncFolder,
+    };
   }
 
   const cleanWorkspaceName = stripGuardAndTrim(workspace.name);
-  if (cleanWorkspaceName && !parseRenameTrigger(cleanWorkspaceName).matched && !isPlaceholderTitle(cleanWorkspaceName)) {
-    return cleanWorkspaceName;
+  if (
+    cleanWorkspaceName &&
+    !parseRenameTrigger(cleanWorkspaceName).matched &&
+    !isPlaceholderTitle(cleanWorkspaceName)
+  ) {
+    return {
+      sourceText: cleanWorkspaceName,
+      workspaceContext: fallbackCtx,
+      primaryAutoSyncFolder: bestAutoSyncFolder,
+    };
   }
 
-  return null;
+  return {
+    sourceText: null,
+    workspaceContext: fallbackCtx,
+    primaryAutoSyncFolder: bestAutoSyncFolder,
+  };
 }
 
 export default function contribute(server: PluginServerContext) {
@@ -223,22 +371,26 @@ export default function contribute(server: PluginServerContext) {
     workspaceId: string;
     cwd: string;
     sourceText: string;
+    workspaceContext?: string | null;
     placeholderTitle?: string | null;
     restoreTitleOnError?: string | null;
     forceOverwrite?: boolean;
     hint?: string | null;
     clearPending?: boolean;
+    syncedFolder?: string | null;
   }): Promise<{ title: string | null; provider: string | null; error: string | null }> {
     const {
       paseo,
       workspaceId,
       cwd,
       sourceText,
+      workspaceContext = null,
       placeholderTitle = null,
       restoreTitleOnError = undefined,
       forceOverwrite = false,
       hint = null,
       clearPending = false,
+      syncedFolder = null,
     } = options;
 
     if (inFlightWorkspaces.has(workspaceId)) {
@@ -254,6 +406,7 @@ export default function contribute(server: PluginServerContext) {
         sourceText,
         settings: cfg,
         hint,
+        workspaceContext,
       });
 
       const wsRef = paseo.workspaces.ref(workspaceId);
@@ -303,6 +456,8 @@ export default function contribute(server: PluginServerContext) {
         .setMetadata({
           ...(clearPending ? { [PENDING_META_KEY]: null } : {}),
           [GENERATED_AT_META_KEY]: new Date().toISOString(),
+          [GENERATED_TITLE_META_KEY]: result.title,
+          ...(syncedFolder ? { [FOLDER_SYNCED_META_KEY]: syncedFolder } : {}),
         })
         .catch(() => {});
 
@@ -363,16 +518,17 @@ export default function contribute(server: PluginServerContext) {
     }
 
     const cfg = await readCurrentSettings();
-    const sourceText = await resolveSourceTextForWorkspace({
+    const resolved = await resolveSourceTextForWorkspace({
       paseo,
       workspace,
+      cwd,
       agentId,
       hint,
       fallbackTitle: restoreTitleOnError ?? lastNonTriggerTitle.get(workspaceId) ?? null,
       focusRecent: cfg.retitleFocusRecent,
     });
 
-    if (!sourceText) {
+    if (!resolved.sourceText) {
       if (restoreTitleOnError !== undefined) {
         await wsRef.setTitle(restoreTitleOnError).catch(() => {});
       }
@@ -387,10 +543,12 @@ export default function contribute(server: PluginServerContext) {
       paseo,
       workspaceId,
       cwd,
-      sourceText,
+      sourceText: resolved.sourceText,
+      workspaceContext: resolved.workspaceContext,
       restoreTitleOnError,
       forceOverwrite: true,
       hint: hint ?? null,
+      syncedFolder: resolved.primaryAutoSyncFolder,
     });
   }
 
@@ -624,13 +782,16 @@ export default function contribute(server: PluginServerContext) {
       return;
     }
 
+    const initialCtx = extractWorkspaceContextFromTimeline([], cwd);
     void runAndApplyTitle({
       paseo,
       workspaceId: workspace.id,
       cwd,
       sourceText: pending.sourceText,
+      workspaceContext: initialCtx.contextBlock,
       placeholderTitle: pending.placeholderTitle,
       clearPending: true,
+      syncedFolder: initialCtx.primaryAutoSyncFolder,
     }).catch((error) => {
       console.error("[paseo-custom-title] workspace.create.after error:", error);
     });
@@ -639,7 +800,7 @@ export default function contribute(server: PluginServerContext) {
   server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
     void ensureWorkspaceWatcher(paseo);
     const cfg = await readCurrentSettings();
-    if (!cfg.enabled || !cfg.autoNameEmptyWorkspace) {
+    if (!cfg.enabled || (!cfg.autoNameEmptyWorkspace && !cfg.autoUpdateOnFolderDetected)) {
       return;
     }
     if (agent.background || agent.metadata?.[INTERNAL_META_KEY]) {
@@ -658,11 +819,7 @@ export default function contribute(server: PluginServerContext) {
     if (!workspace) {
       return;
     }
-    if (
-      workspace.metadata?.[INTERNAL_META_KEY] ||
-      workspace.metadata?.[PENDING_META_KEY] ||
-      workspace.metadata?.[GENERATED_AT_META_KEY]
-    ) {
+    if (workspace.metadata?.[INTERNAL_META_KEY] || workspace.metadata?.[PENDING_META_KEY]) {
       return;
     }
 
@@ -675,23 +832,67 @@ export default function contribute(server: PluginServerContext) {
       return;
     }
 
+    const snapshot = await readAgentSourceSnapshot(paseo, agent.id, cwd, cfg.retitleFocusRecent);
     const agentTitle = stripGuardAndTrim(agent.title);
     const promptText =
-      (await readUserPromptFromAgent(paseo, agent.id)) ??
+      snapshot.sourceText ??
       (agentTitle && !isPlaceholderTitle(agentTitle) ? agentTitle : null);
     if (!promptText) {
       return;
     }
 
     const provisional = deriveProvisionalTitle(promptText);
-    const currentTitle = workspace.title?.trim() || null;
-    // Only auto-name untitled workspaces: no title, the raw first-line prompt, or a placeholder
-    // echo such as a slash command or handoff block. Leave rename triggers to their own path.
+    const currentTitle = stripGuardAndTrim(workspace.title);
+    const alreadyGenerated = Boolean(workspace.metadata?.[GENERATED_AT_META_KEY]);
     const untitled =
       !currentTitle ||
       currentTitle === provisional ||
       (isPlaceholderTitle(currentTitle) && !parseRenameTrigger(currentTitle).matched);
-    if (!untitled) {
+
+    // Case 1: Empty/untitled workspace getting its first auto-generated title
+    if (!alreadyGenerated && cfg.autoNameEmptyWorkspace) {
+      if (!untitled) {
+        return;
+      }
+      void runAndApplyTitle({
+        paseo,
+        workspaceId,
+        cwd,
+        sourceText: promptText,
+        workspaceContext: snapshot.workspaceContext,
+        placeholderTitle: workspace.title?.trim() || null,
+        syncedFolder: snapshot.primaryAutoSyncFolder,
+      }).catch((error) => {
+        console.error("[paseo-custom-title] agent.turn.after error:", error);
+      });
+      return;
+    }
+
+    // Case 2: Post-turn one-time auto-update when the agent worked in a sibling feature folder
+    // (e.g. opened in `master` and edited `../feat_jack_device_timed_notification`).
+    const targetFolder = snapshot.primaryAutoSyncFolder;
+    if (!cfg.autoUpdateOnFolderDetected || !targetFolder) {
+      return;
+    }
+    if (workspace.metadata?.[FOLDER_SYNCED_META_KEY] === targetFolder) {
+      return;
+    }
+    if (currentTitle && (currentTitle === targetFolder || currentTitle.includes(targetFolder))) {
+      return;
+    }
+
+    // Respect manual user renames: only overwrite if title is still auto-generated or provisional.
+    const lastGeneratedTitle =
+      typeof workspace.metadata?.[GENERATED_TITLE_META_KEY] === "string"
+        ? stripGuardAndTrim(workspace.metadata[GENERATED_TITLE_META_KEY])
+        : null;
+    const safeToAutoUpdate =
+      untitled ||
+      Boolean(workspace.title?.endsWith(ZERO_WIDTH_GUARD)) ||
+      (lastGeneratedTitle !== null && currentTitle === lastGeneratedTitle) ||
+      (lastGeneratedTitle === null && alreadyGenerated);
+
+    if (!safeToAutoUpdate) {
       return;
     }
 
@@ -700,9 +901,11 @@ export default function contribute(server: PluginServerContext) {
       workspaceId,
       cwd,
       sourceText: promptText,
-      placeholderTitle: currentTitle,
+      workspaceContext: snapshot.workspaceContext,
+      forceOverwrite: true,
+      syncedFolder: targetFolder,
     }).catch((error) => {
-      console.error("[paseo-custom-title] agent.turn.after error:", error);
+      console.error("[paseo-custom-title] agent.turn.after folder sync error:", error);
     });
   });
 

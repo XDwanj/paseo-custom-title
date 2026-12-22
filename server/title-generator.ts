@@ -28,9 +28,10 @@ export async function generateCustomTitle(options: {
   sourceText: string;
   settings: TitleSettingsValues;
   hint?: string | null;
+  workspaceContext?: string | null;
   timeoutMs?: number;
 }): Promise<GenerateCustomTitleResult> {
-  const { paseo, cwd, sourceText, settings, hint, timeoutMs = 30_000 } = options;
+  const { paseo, cwd, sourceText, settings, hint, workspaceContext, timeoutMs = 30_000 } = options;
 
   let resolution;
   try {
@@ -56,6 +57,7 @@ export async function generateCustomTitle(options: {
     maxLength: settings.maxLength,
     sourceText,
     hint,
+    workspaceContext,
   });
 
   const errors: string[] = [];
@@ -84,6 +86,13 @@ export async function generateCustomTitle(options: {
       const finished = await agentHandle.waitForFinish(timeoutMs);
       let rawText = finished.lastMessage ?? "";
 
+      if (finished.status !== "idle") {
+        errors.push(
+          `${providerSpec}: status=${finished.status}${finished.error ? ` (${finished.error})` : ""}`,
+        );
+        continue;
+      }
+
       if (!rawText.trim()) {
         const timeline = await agentHandle.timeline
           .refetch({ direction: "tail", limit: 6 })
@@ -99,8 +108,8 @@ export async function generateCustomTitle(options: {
         }
       }
 
-      if (finished.status !== "idle" && !rawText.trim()) {
-        errors.push(`${providerSpec}: status=${finished.status}${finished.error ? ` (${finished.error})` : ""}`);
+      if (/^\s*\[System Error\]/i.test(rawText)) {
+        errors.push(`${providerSpec}: system error response (${rawText.slice(0, 120)})`);
         continue;
       }
 

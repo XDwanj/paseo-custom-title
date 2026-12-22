@@ -113,7 +113,8 @@ function SettingsControls({
         | "respectRepoPaseoJson"
         | "autoNameEmptyWorkspace"
         | "retitleFocusRecent"
-        | "renameAgentTab",
+        | "renameAgentTab"
+        | "autoUpdateOnFolderDetected",
       value: boolean,
     ) => {
       setSavedNotice(null);
@@ -229,6 +230,13 @@ function SettingsControls({
             value={settings.values.renameAgentTab}
             disabled={settings.saving}
             onValueChange={(v) => saveBoolean("renameAgentTab", v)}
+          />
+          <SettingsSwitch
+            label="Auto-update title on sibling folder activity"
+            hint="After an agent turn finishes, if it edited or ran commands in a sibling feature folder (such as ../feat_*) not yet reflected in the auto-generated title, re-run title generation once."
+            value={settings.values.autoUpdateOnFolderDetected}
+            disabled={settings.saving}
+            onValueChange={(v) => saveBoolean("autoUpdateOnFolderDetected", v)}
           />
         </SettingsCard>
       </SettingsSection>

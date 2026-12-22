@@ -22,11 +22,17 @@ import {
   pickPreferredWorkspaceAgents,
 } from "../server/retitle-trigger";
 import {
+  DEFAULT_MAX_LENGTH,
   DEFAULT_TITLE_INSTRUCTIONS,
   defaultTitleSettings,
   LEGACY_DEFAULT_TITLE_INSTRUCTIONS,
+  PREVIOUS_DEFAULT_TITLE_INSTRUCTIONS,
   titleSettingsSchema,
 } from "../shared/settings";
+import {
+  extractRecentAssistantSummary,
+  extractWorkspaceContextFromTimeline,
+} from "../server/workspace-context";
 
 test("deriveProvisionalTitle takes first non-empty line and clamps to 60 chars", () => {
   assert.equal(deriveProvisionalTitle("\n  \n  修复   登录鉴权 bug \n第二行"), "修复 登录鉴权 bug");
@@ -254,14 +260,19 @@ test("buildRecentFocusSource falls back to the first message without recent sign
 
 test("title settings migrate the legacy default prompt and keep custom prompts", () => {
   assert.equal(defaultTitleSettings().promptInstructions, DEFAULT_TITLE_INSTRUCTIONS);
+  assert.equal(defaultTitleSettings().maxLength, DEFAULT_MAX_LENGTH);
+  assert.equal(defaultTitleSettings().autoUpdateOnFolderDetected, true);
   assert.equal(
     titleSettingsSchema.parse({ promptInstructions: LEGACY_DEFAULT_TITLE_INSTRUCTIONS }).promptInstructions,
+    DEFAULT_TITLE_INSTRUCTIONS,
+  );
+  assert.equal(
+    titleSettingsSchema.parse({ promptInstructions: PREVIOUS_DEFAULT_TITLE_INSTRUCTIONS }).promptInstructions,
     DEFAULT_TITLE_INSTRUCTIONS,
   );
   assert.equal(titleSettingsSchema.parse({ promptInstructions: "自定义风格" }).promptInstructions, "自定义风格");
   assert.ok(DEFAULT_TITLE_INSTRUCTIONS.length <= 2000);
 });
-
 test("expandUserMessage drops automation pokes and bare slash commands, keeps command args", () => {
   assert.deepEqual(expandUserMessage("Resume working."), []);
   assert.deepEqual(expandUserMessage("  /compact  "), []);
@@ -314,4 +325,120 @@ test("parseGeneratedTitle trims trailing period and truncates at a boundary", ()
     "Vaultwarden 1.33：排查浏览器扩展",
   );
   assert.equal(parseGeneratedTitle('{"title":"一二三四五六七八九十"}', 6), "一二三四五六");
+});
+
+test("extractWorkspaceContextFromTimeline identifies sibling feature folders from edits, shell, and mentions", () => {
+  const cwd = "/home/xdwanj/Project/DADAO/Golang/backend/master";
+  const entries = [
+    {
+      item: {
+        type: "user_message",
+        text: "https://project.feishu.cn/syi4nn/story/detail/7199721214 帮我改一下定时通知",
+      },
+    },
+    {
+      item: {
+        type: "tool_call",
+        name: "shell",
+        detail: {
+          type: "shell",
+          command: "cd ../feat_jack_device_timed_notification && git status",
+        },
+      },
+    },
+    {
+      item: {
+        type: "tool_call",
+        name: "edit_file",
+        detail: {
+          type: "edit",
+          filePath: "/home/xdwanj/Project/DADAO/Golang/backend/feat_jack_device_timed_notification/device-admin/service.go",
+        },
+      },
+    },
+    {
+      item: {
+        type: "tool_call",
+        name: "read_file",
+        detail: {
+          type: "read",
+          filePath: "../release/s2612_04/README.md",
+        },
+      },
+    },
+    {
+      item: {
+        type: "assistant_message",
+        text: "已在 feat_jack_device_timed_notification 中完成修改。",
+      },
+    },
+  ];
+
+  const ctx = extractWorkspaceContextFromTimeline(entries, cwd);
+  assert.equal(ctx.openedFolder, "master");
+  assert.equal(ctx.primaryAutoSyncFolder, "feat_jack_device_timed_notification");
+  assert.equal(ctx.touchedFolders[0]?.folder, "feat_jack_device_timed_notification");
+  assert.equal(ctx.touchedFolders[0]?.writes, 1);
+  assert.equal(ctx.touchedFolders[0]?.shells, 1);
+  assert.ok(ctx.contextBlock.includes("feat_jack_device_timed_notification"));
+  assert.ok(ctx.contextBlock.includes("release/s2612_04"));
+
+  const prompt = buildTitlePrompt({
+    instructions: DEFAULT_TITLE_INSTRUCTIONS,
+    maxLength: DEFAULT_MAX_LENGTH,
+    sourceText: "修改定时通知",
+    workspaceContext: ctx.contextBlock,
+  });
+  assert.ok(prompt.includes("<workspace_context>"));
+  assert.ok(prompt.includes("feat_jack_device_timed_notification"));
+});
+
+test("extractWorkspaceContextFromTimeline returns null primaryAutoSyncFolder for plain master chat", () => {
+  const cwd = "/home/xdwanj/Project/DADAO/Golang/backend/master";
+  const entries = [
+    { item: { type: "user_message", text: "排查 paseo retitle 插件问题" } },
+    {
+      item: {
+        type: "tool_call",
+        name: "read_file",
+        detail: { type: "read", filePath: "/home/xdwanj/Project/DADAO/Golang/backend/master/Makefile" },
+      },
+    },
+    { item: { type: "assistant_message", text: "已经查清楚原因。" } },
+  ];
+
+  const ctx = extractWorkspaceContextFromTimeline(entries, cwd);
+  assert.equal(ctx.openedFolder, "master");
+  assert.equal(ctx.primaryAutoSyncFolder, null);
+  assert.equal(ctx.touchedFolders.length, 0);
+});
+
+test("extractWorkspaceContextFromTimeline handles unknown tool inputs and nested release folders", () => {
+  const cwd = "/home/xdwanj/Project/DADAO/Golang/backend/master";
+  const entries = [
+    {
+      item: {
+        type: "tool_call",
+        name: "edit_file",
+        detail: {
+          type: "unknown",
+          input: {
+            Path: "/home/xdwanj/Project/DADAO/Golang/backend/fix_wj_ad_play_state/advertising/handler.go",
+          },
+          output: null,
+        },
+      },
+    },
+  ];
+  const ctx = extractWorkspaceContextFromTimeline(entries, cwd);
+  assert.equal(ctx.primaryAutoSyncFolder, "fix_wj_ad_play_state");
+  assert.equal(ctx.touchedFolders[0]?.writes, 1);
+});
+
+test("extractRecentAssistantSummary skips system error responses", () => {
+  const entries = [
+    { item: { type: "assistant_message", text: "第一条回复：已分析完成" } },
+    { item: { type: "assistant_message", text: '[System Error] {"type":"error","status":400}' } },
+  ];
+  assert.equal(extractRecentAssistantSummary(entries), "第一条回复：已分析完成");
 });
