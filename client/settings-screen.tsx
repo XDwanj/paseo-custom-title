@@ -17,6 +17,7 @@ import {
 import { modelStatusRpc } from "../shared/contracts";
 import {
   DEFAULT_MAX_LENGTH,
+  DEFAULT_PERIODIC_REFRESH_INTERVAL_MINUTES,
   DEFAULT_TITLE_INSTRUCTIONS,
   titleSettings,
 } from "../shared/settings";
@@ -39,9 +40,14 @@ function SettingsControls({
   const callModelStatus = useRpc(modelStatusRpc);
   const [promptDraft, setPromptDraft] = useState(settings.values.promptInstructions);
   const [maxLenDraft, setMaxLenDraft] = useState(String(settings.values.maxLength));
+  const [refreshIntervalDraft, setRefreshIntervalDraft] = useState(
+    String(settings.values.periodicRefreshIntervalMinutes),
+  );
   const [draftRevision, setDraftRevision] = useState(settings.revision);
   const [localError, setLocalError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [refreshError, setRefreshError] = useState<string | null>(null);
+  const [refreshSavedNotice, setRefreshSavedNotice] = useState<string | null>(null);
   const [modelStatus, setModelStatus] = useState<ModelStatusView>({
     loading: true,
     summary: "Reading Paseo Metadata Generation configuration...",
@@ -52,9 +58,16 @@ function SettingsControls({
     if (settings.revision !== draftRevision) {
       setPromptDraft(settings.values.promptInstructions);
       setMaxLenDraft(String(settings.values.maxLength));
+      setRefreshIntervalDraft(String(settings.values.periodicRefreshIntervalMinutes));
       setDraftRevision(settings.revision);
     }
-  }, [settings.revision, settings.values.promptInstructions, settings.values.maxLength, draftRevision]);
+  }, [
+    settings.revision,
+    settings.values.promptInstructions,
+    settings.values.maxLength,
+    settings.values.periodicRefreshIntervalMinutes,
+    draftRevision,
+  ]);
 
   const loadModelStatus = useCallback(async () => {
     setModelStatus({
@@ -114,7 +127,8 @@ function SettingsControls({
         | "autoNameEmptyWorkspace"
         | "retitleFocusRecent"
         | "renameAgentTab"
-        | "autoUpdateOnFolderDetected",
+        | "autoUpdateOnFolderDetected"
+        | "periodicRefreshEnabled",
       value: boolean,
     ) => {
       setSavedNotice(null);
@@ -152,6 +166,28 @@ function SettingsControls({
     }
   }, [promptDraft, maxLenDraft, settings, draftRevision]);
 
+  const handleSaveRefreshInterval = useCallback(async () => {
+    setRefreshError(null);
+    setRefreshSavedNotice(null);
+
+    const parsedInterval = Number.parseInt(refreshIntervalDraft.trim(), 10);
+    if (!Number.isFinite(parsedInterval) || parsedInterval < 1 || parsedInterval > 1440) {
+      setRefreshError("Refresh interval must be an integer between 1 and 1440 minutes.");
+      return;
+    }
+
+    const ok = await settings.save(
+      {
+        ...settings.values,
+        periodicRefreshIntervalMinutes: parsedInterval,
+      },
+      draftRevision,
+    );
+    if (ok) {
+      setRefreshSavedNotice("Saved and rescheduled.");
+    }
+  }, [refreshIntervalDraft, settings, draftRevision]);
+
   const handleResetDefaults = useCallback(async () => {
     setLocalError(null);
     setSavedNotice(null);
@@ -160,12 +196,14 @@ function SettingsControls({
         ...settings.values,
         promptInstructions: DEFAULT_TITLE_INSTRUCTIONS,
         maxLength: DEFAULT_MAX_LENGTH,
+        periodicRefreshIntervalMinutes: DEFAULT_PERIODIC_REFRESH_INTERVAL_MINUTES,
       },
       settings.revision,
     );
     if (ok) {
       setPromptDraft(DEFAULT_TITLE_INSTRUCTIONS);
       setMaxLenDraft(String(DEFAULT_MAX_LENGTH));
+      setRefreshIntervalDraft(String(DEFAULT_PERIODIC_REFRESH_INTERVAL_MINUTES));
       setSavedNotice("Restored default instructions.");
     }
   }, [settings]);
@@ -173,6 +211,8 @@ function SettingsControls({
   const dirty =
     promptDraft.trim() !== settings.values.promptInstructions ||
     maxLenDraft.trim() !== String(settings.values.maxLength);
+  const refreshDirty =
+    refreshIntervalDraft.trim() !== String(settings.values.periodicRefreshIntervalMinutes);
 
   return (
     <View>
@@ -237,6 +277,45 @@ function SettingsControls({
             value={settings.values.autoUpdateOnFolderDetected}
             disabled={settings.saving}
             onValueChange={(v) => saveBoolean("autoUpdateOnFolderDetected", v)}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      <SettingsSection title="Periodic Refresh">
+        <SettingsCard>
+          <SettingsSwitch
+            label="Periodically refresh updated workspaces"
+            hint="Re-check workspaces active within the last 7 days on a schedule, and regenerate titles only when conversation or folder context actually changed."
+            value={settings.values.periodicRefreshEnabled}
+            disabled={settings.saving}
+            onValueChange={(v) => saveBoolean("periodicRefreshEnabled", v)}
+          />
+          <SettingsInput
+            key={`refreshInterval-${settings.revision}`}
+            label="Check interval in minutes (1-1440)"
+            initialValue={refreshIntervalDraft}
+            onChangeText={(text) => {
+              setRefreshIntervalDraft(text);
+              setRefreshSavedNotice(null);
+              setRefreshError(null);
+            }}
+            disabled={settings.saving || !settings.values.periodicRefreshEnabled}
+          />
+          {refreshError ? (
+            <SettingsRow label="Invalid interval" error={refreshError}>
+              <View />
+            </SettingsRow>
+          ) : null}
+          {refreshSavedNotice ? (
+            <SettingsRow label="Status">
+              <Text style={styles.notice}>{refreshSavedNotice}</Text>
+            </SettingsRow>
+          ) : null}
+          <SettingsAction
+            label="Save refresh interval"
+            actionLabel={settings.saving ? "Saving..." : refreshDirty ? "Save interval" : "Saved"}
+            disabled={settings.saving || !refreshDirty || !settings.values.periodicRefreshEnabled}
+            onPress={() => void handleSaveRefreshInterval()}
           />
         </SettingsCard>
       </SettingsSection>

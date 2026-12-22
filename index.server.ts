@@ -33,6 +33,12 @@ import {
   extractRecentAssistantSummary,
   extractWorkspaceContextFromTimeline,
 } from "./server/workspace-context";
+import {
+  computeSourceHash,
+  selectPeriodicRefreshCandidates,
+  type PeriodicAgentInput,
+  type PeriodicWorkspaceCandidateInput,
+} from "./server/periodic-refresh";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -40,6 +46,10 @@ const PENDING_META_KEY = "paseo-custom-title.pending";
 const GENERATED_AT_META_KEY = "paseo-custom-title.generatedAt";
 const GENERATED_TITLE_META_KEY = "paseo-custom-title.generatedTitle";
 const FOLDER_SYNCED_META_KEY = "paseo-custom-title.folderSynced";
+const SOURCE_HASH_META_KEY = "paseo-custom-title.sourceHash";
+const CHECKED_AT_META_KEY = "paseo-custom-title.checkedAt";
+
+const PERIODIC_INITIAL_DELAY_MS = 60_000;
 
 interface PendingTitlePayload {
   sourceText: string;
@@ -333,6 +343,10 @@ export default function contribute(server: PluginServerContext) {
 
   let watcherStartPromise: Promise<void> | null = null;
   let releaseWorkspaceWatcher: (() => Promise<void>) | null = null;
+  let activePaseo: PaseoApi | null = null;
+  let periodicTimer: ReturnType<typeof setTimeout> | null = null;
+  let periodicInitialized = false;
+  let periodicTickRunning = false;
   let disposed = false;
 
   function broadcast(event: WorkspaceWatchEvent): void {
@@ -455,11 +469,15 @@ export default function contribute(server: PluginServerContext) {
       if (cfg.renameAgentTab) {
         await mirrorTitleToSoleAgent(paseo, workspaceId, agentTitle, targetAgentId);
       }
+      const nowIso = new Date().toISOString();
+      const sourceHash = computeSourceHash(sourceText, workspaceContext);
       await wsRef
         .setMetadata({
           ...(clearPending ? { [PENDING_META_KEY]: null } : {}),
-          [GENERATED_AT_META_KEY]: new Date().toISOString(),
+          [GENERATED_AT_META_KEY]: nowIso,
+          [CHECKED_AT_META_KEY]: nowIso,
           [GENERATED_TITLE_META_KEY]: result.title,
+          [SOURCE_HASH_META_KEY]: sourceHash,
           ...(syncedFolder ? { [FOLDER_SYNCED_META_KEY]: syncedFolder } : {}),
         })
         .catch(() => {});
@@ -633,9 +651,161 @@ export default function contribute(server: PluginServerContext) {
     }
   }
 
+  function clearPeriodicTimer(): void {
+    if (periodicTimer) {
+      clearTimeout(periodicTimer);
+      periodicTimer = null;
+    }
+  }
+
+  async function schedulePeriodicRefresh(
+    paseo: PaseoApi,
+    overrideDelayMs?: number,
+  ): Promise<void> {
+    clearPeriodicTimer();
+    if (disposed) {
+      return;
+    }
+    const cfg = await readCurrentSettings();
+    if (disposed || !cfg.enabled || !cfg.periodicRefreshEnabled) {
+      return;
+    }
+    const delayMs =
+      overrideDelayMs ?? Math.max(60_000, cfg.periodicRefreshIntervalMinutes * 60_000);
+    periodicTimer = setTimeout(() => {
+      periodicTimer = null;
+      void runPeriodicRefreshTick(paseo);
+    }, delayMs);
+    periodicTimer.unref?.();
+  }
+
+  async function runPeriodicRefreshTick(paseo: PaseoApi): Promise<void> {
+    if (disposed || periodicTickRunning) {
+      return;
+    }
+    periodicTickRunning = true;
+    try {
+      const cfg = await readCurrentSettings();
+      if (!cfg.enabled || !cfg.periodicRefreshEnabled) {
+        return;
+      }
+
+      const [wsResult, agentsResult] = await Promise.all([
+        paseo.workspaces.list({ page: { limit: 200 } }).catch(() => null),
+        paseo.agents.list({ page: { limit: 200 } }).catch(() => null),
+      ]);
+      if (!wsResult) {
+        return;
+      }
+
+      const candidates = selectPeriodicRefreshCandidates({
+        workspaces: (wsResult.entries ?? []) as ReadonlyArray<PeriodicWorkspaceCandidateInput>,
+        agents: ((agentsResult?.entries ?? []).map((entry) => entry.agent) ??
+          []) as ReadonlyArray<PeriodicAgentInput>,
+        inFlightWorkspaceIds: inFlightWorkspaces,
+        metaKeys: {
+          internalKey: INTERNAL_META_KEY,
+          pendingKey: PENDING_META_KEY,
+          generatedAtKey: GENERATED_AT_META_KEY,
+          generatedTitleKey: GENERATED_TITLE_META_KEY,
+          checkedAtKey: CHECKED_AT_META_KEY,
+        },
+      });
+
+      let updatedCount = 0;
+      let skippedUnchangedCount = 0;
+
+      for (const candidate of candidates) {
+        if (disposed) {
+          break;
+        }
+        const workspace = candidate.workspace;
+        const cwd = workspace.workspaceDirectory;
+        if (!cwd) {
+          continue;
+        }
+        if (cfg.respectRepoPaseoJson && (await hasRepoTitleInstructions(cwd))) {
+          continue;
+        }
+
+        const resolved = await resolveSourceTextForWorkspace({
+          paseo,
+          workspace,
+          cwd,
+          agentId: candidate.primaryAgentId,
+          focusRecent: cfg.retitleFocusRecent,
+        });
+
+        const wsRef = paseo.workspaces.ref(workspace.id);
+        if (!resolved.sourceText) {
+          await wsRef
+            .setMetadata({ [CHECKED_AT_META_KEY]: new Date().toISOString() })
+            .catch(() => {});
+          continue;
+        }
+
+        const nextHash = computeSourceHash(resolved.sourceText, resolved.workspaceContext);
+        const prevHash =
+          typeof workspace.metadata?.[SOURCE_HASH_META_KEY] === "string"
+            ? (workspace.metadata[SOURCE_HASH_META_KEY] as string)
+            : null;
+
+        if (prevHash !== null && prevHash === nextHash) {
+          skippedUnchangedCount += 1;
+          await wsRef
+            .setMetadata({ [CHECKED_AT_META_KEY]: new Date().toISOString() })
+            .catch(() => {});
+          continue;
+        }
+
+        const res = await runAndApplyTitle({
+          paseo,
+          workspaceId: workspace.id,
+          cwd,
+          sourceText: resolved.sourceText,
+          workspaceContext: resolved.workspaceContext,
+          forceOverwrite: true,
+          syncedFolder: resolved.primaryAutoSyncFolder,
+          targetAgentId: candidate.primaryAgentId,
+        });
+        if (res.title) {
+          updatedCount += 1;
+        } else {
+          await wsRef
+            .setMetadata({ [CHECKED_AT_META_KEY]: new Date().toISOString() })
+            .catch(() => {});
+        }
+      }
+
+      if (updatedCount > 0 || skippedUnchangedCount > 0) {
+        console.log(
+          `[paseo-custom-title] periodic refresh done (candidates=${candidates.length}, updated=${updatedCount}, unchanged=${skippedUnchangedCount})`,
+        );
+      }
+    } catch (error) {
+      console.warn("[paseo-custom-title] periodic refresh tick failed:", error);
+    } finally {
+      periodicTickRunning = false;
+      if (!disposed) {
+        void schedulePeriodicRefresh(paseo);
+      }
+    }
+  }
+
+  const unsubscribeSettings = settingsHandle.subscribe(() => {
+    if (activePaseo && !disposed) {
+      void schedulePeriodicRefresh(activePaseo);
+    }
+  });
+
   async function ensureWorkspaceWatcher(paseo: PaseoApi): Promise<void> {
     if (disposed) {
       return;
+    }
+    activePaseo = paseo;
+    if (!periodicInitialized) {
+      periodicInitialized = true;
+      void schedulePeriodicRefresh(paseo, PERIODIC_INITIAL_DELAY_MS);
     }
     if (watcherStartPromise) {
       return watcherStartPromise;
@@ -952,6 +1122,8 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     disposed = true;
+    clearPeriodicTimer();
+    await Promise.resolve(unsubscribeSettings()).catch(() => {});
     subscribers.clear();
     inFlightWorkspaces.clear();
     knownWorkspaceIds.clear();

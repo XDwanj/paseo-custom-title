@@ -23,6 +23,7 @@ export const LEGACY_DEFAULT_TITLE_INSTRUCTIONS =
   "Write a concise, actionable task title in the same language as the user's prompt (under 15 words or 15 CJK characters). Preserve explicit identifiers such as Issue/PR numbers, file names, or key technical terms.";
 
 export const DEFAULT_MAX_LENGTH = 64;
+export const DEFAULT_PERIODIC_REFRESH_INTERVAL_MINUTES = 30;
 
 export const titleSettingsSchema = z.object({
   enabled: z.boolean().default(true),
@@ -49,6 +50,13 @@ export const titleSettingsSchema = z.object({
   retitleFocusRecent: z.boolean().default(true),
   renameAgentTab: z.boolean().default(true),
   autoUpdateOnFolderDetected: z.boolean().default(true),
+  periodicRefreshEnabled: z.boolean().default(true),
+  periodicRefreshIntervalMinutes: z
+    .number()
+    .int("Refresh interval must be an integer")
+    .min(1, "Refresh interval must be at least 1 minute")
+    .max(1440, "Refresh interval must be at most 1440 minutes (24 hours)")
+    .default(DEFAULT_PERIODIC_REFRESH_INTERVAL_MINUTES),
 });
 
 export type TitleSettingsValues = z.output<typeof titleSettingsSchema>;
